@@ -4,9 +4,17 @@ One small window with every game on this PC: Steam, Steam Family, Epic, Xbox, Bl
 
 It is a single native Windows program written in C++. It needs no browser, no Python and nothing installed.
 
+## Download
+
+**[Download GameLibrary.exe](https://github.com/Maze006/Game-Manager/releases/latest/download/GameLibrary.exe)**, put it in a folder of its own and open it. There is nothing to install. It keeps its settings in a `data` folder next to itself.
+
+- Works on 64-bit Windows 10 and 11.
+- The program isn't code-signed, so Windows may say it protected your PC. If you trust it, click **More info**, then **Run anyway**.
+- To remove it, delete the folder.
+
 ## Use it
 
-Open `Game Library.exe`. Opening it again brings back the window that is already open.
+Open the program. Opening it again brings back the window that is already open.
 
 - **Search:** just start typing.
 - **Keyboard:** arrow keys and Enter pick and play. Ctrl+1 to Ctrl+5 switch tabs. F5 rescans.
