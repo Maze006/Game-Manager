@@ -1,0 +1,7 @@
+data/
+*.exe
+*.lnk
+plan.md
+PLAN.md
+*-plan.md
+plans/
