@@ -1,3 +1,5 @@
+<img src="src/icon.png" width="128" alt="Game Library icon">
+
 # Game Library
 
 One small window with every game on this PC: Steam, Steam Family, Epic, Xbox, BlueStacks, and games you made or copied here yourself. Click a game to play it, or to install it if it is not on this PC.
