@@ -19,8 +19,8 @@ const wchar_t APP[] = L"Game Library", FRAME_CLASS[] = L"GameLibraryFrame", GRID
 const COLORREF BG = RGB(18, 22, 20), RAISED = RGB(28, 34, 31), LINE = RGB(45, 53, 49), TEXT = RGB(230, 234, 230),
                MUTED = RGB(155, 166, 159), GO = RGB(143, 214, 165), GO_INK = RGB(13, 33, 21), WARN = RGB(233, 196, 106);
 enum { SEARCH = 100, SORT, RESCAN, INSTALLED, ADD, TAB };  // TAB + 0..4
-enum { COVER_READY = WM_APP + 1, DRIVES_READY };
-enum { TOAST_TIMER = 1 };
+enum { COVER_DOWNLOADED = WM_APP + 1, COVER_LOADED, DRIVES_READY };
+enum { TOAST_TIMER = 1, GLIDE_TIMER, FREE_TIMER };
 const int TAB_COUNT = 5;
 const wchar_t* const TABS[TAB_COUNT] = {L"All", L"Steam", L"Steam Family", L"Epic", L"This PC"};
 const wchar_t* const STORES[] = {L"Steam", L"Epic", L"Xbox", L"BlueStacks", L"This PC"};  // by enum Store
@@ -38,11 +38,10 @@ Library library;                  // everything on show
 std::vector<Game> driveGames;     // the part that the drive search found
 bool searching, searchAgain;
 std::vector<int> shown;           // indexes into library.games, in display order
-std::map<int, HBITMAP> covers;    // game index -> scaled cover, only for rows on screen
-int tab, sorting, counts[TAB_COUNT], coverW, coverH;
+int tab, sorting, counts[TAB_COUNT];
 bool installedOnly;
 bool keyboard;  // the selected card is marked only once the keyboard is used
-int scrollY, hover = -1, selected = -1;
+int scrollY, glideTo = -1, hover = -1, selected = -1;  // glideTo: where a smooth scroll is heading, -1 if none
 wstring toastText;
 
 HWND button(int id) { return buttons[id - SORT]; }
@@ -112,7 +111,7 @@ int textWidth(const wstring& s, HFONT f) {
 wstring downloadedCover(const Game& g) { return dataDir + L"\\covers\\" + wide(g.id) + L".jpg"; }
 
 // Scale a picture down by averaging the pixels under each new one. Much faster than GDI+ at the same quality.
-bool shrink(Gdiplus::Bitmap& source, float left, float top, float step, BYTE* out, int stride) {
+bool shrink(Gdiplus::Bitmap& source, float left, float top, float step, BYTE* out, int stride, int coverW, int coverH) {
     const int sw = source.GetWidth(), sh = source.GetHeight();
     Gdiplus::BitmapData in;
     Gdiplus::Rect all(0, 0, sw, sh);
@@ -143,22 +142,57 @@ bool shrink(Gdiplus::Bitmap& source, float left, float top, float step, BYTE* ou
     return true;
 }
 
-// Decode a cover once at exactly the size it is shown, with rounded corners baked in.
-HBITMAP loadCover(const Game& g) {
-    wstring path = g.cover;
-    if (path.empty() && g.store != LOCAL) path = downloadedCover(g);
-    if (path.empty() || !isFile(path)) return nullptr;
-    Gdiplus::Bitmap source(path.c_str());
-    if (source.GetLastStatus() != Gdiplus::Ok || !source.GetWidth() || !source.GetHeight()) return nullptr;
-
+HBITMAP coverBitmap(int w, int h, void** bits) {
     BITMAPINFO info = {};
     info.bmiHeader.biSize = sizeof(info.bmiHeader);
-    info.bmiHeader.biWidth = coverW;
-    info.bmiHeader.biHeight = -coverH;
+    info.bmiHeader.biWidth = w;
+    info.bmiHeader.biHeight = -h;
     info.bmiHeader.biPlanes = 1;
     info.bmiHeader.biBitCount = 24;
+    return CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, bits, nullptr, 0);
+}
+
+void blankCard(HDC dc, int w, int h) {
+    RECT all = {0, 0, w, h};
+    HBRUSH back = CreateSolidBrush(BG);
+    FillRect(dc, &all, back);
+    DeleteObject(back);
+    roundRect(dc, all, 8, RAISED, RAISED);
+}
+
+// For a program without a cover: its icon on a plain card. Null if it has no icon either.
+HBITMAP programCard(const Game& g, int w, int h) {
+    typedef UINT(WINAPI * Extract)(LPCWSTR, int, int, int, HICON*, UINT*, UINT, UINT);
+    static const auto extract = entry<Extract>(L"user32.dll", "PrivateExtractIconsW");
+    const int size = px(96);
+    HICON icon = nullptr;
+    if (g.path.empty() || !extract || extract(g.path.c_str(), 0, size, size, &icon, nullptr, 1, 0) == 0xFFFFFFFF || !icon)
+        return nullptr;
     void* bits;
-    HBITMAP out = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HBITMAP out = coverBitmap(w, h, &bits);
+    if (out) {
+        HDC dc = CreateCompatibleDC(nullptr);
+        HGDIOBJ old = SelectObject(dc, out);
+        blankCard(dc, w, h);
+        DrawIconEx(dc, (w - size) / 2, (h - size) / 2, icon, size, size, 0, nullptr, DI_NORMAL);
+        SelectObject(dc, old);
+        DeleteDC(dc);
+    }
+    DestroyIcon(icon);
+    return out;
+}
+
+// Decode a cover once at exactly the size it is shown, with rounded corners baked in.
+HBITMAP loadCover(const Game& g, int coverW, int coverH) {
+    wstring path = g.cover;
+    if (path.empty() && g.store != LOCAL) path = downloadedCover(g);
+    if (path.empty() || !isFile(path)) return programCard(g, coverW, coverH);
+    Gdiplus::Bitmap source(path.c_str());
+    if (source.GetLastStatus() != Gdiplus::Ok || !source.GetWidth() || !source.GetHeight())
+        return programCard(g, coverW, coverH);
+
+    void* bits;
+    HBITMAP out = coverBitmap(coverW, coverH, &bits);
     if (!out) return nullptr;
 
     const int stride = (coverW * 3 + 3) & ~3;
@@ -167,9 +201,8 @@ HBITMAP loadCover(const Game& g) {
         HGDIOBJ old = SelectObject(dc, out);
         const int size = coverW * 3 / 5;
         {
+            blankCard(dc, coverW, coverH);
             Gdiplus::Graphics to(dc);
-            to.Clear(plus(BG));
-            roundRect(dc, {0, 0, coverW, coverH}, 8, RAISED, RAISED);
             to.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
             to.DrawImage(&source, (coverW - size) / 2, (coverH - size) / 2, size, size);
         }
@@ -181,7 +214,7 @@ HBITMAP loadCover(const Game& g) {
     const float sw = (float)source.GetWidth(), sh = (float)source.GetHeight();
     const float zoom = std::max(coverW / sw, coverH / sh), cw = coverW / zoom, ch = coverH / zoom;
     if (zoom < 1) {
-        if (!shrink(source, (sw - cw) / 2, (sh - ch) / 2, 1 / zoom, (BYTE*)bits, stride)) return DeleteObject(out), nullptr;
+        if (!shrink(source, (sw - cw) / 2, (sh - ch) / 2, 1 / zoom, (BYTE*)bits, stride, coverW, coverH)) return DeleteObject(out), nullptr;
     } else {
         Gdiplus::Bitmap target(coverW, coverH, stride, PixelFormat24bppRGB, (BYTE*)bits);
         Gdiplus::Graphics to(&target);
@@ -214,9 +247,59 @@ HBITMAP loadCover(const Game& g) {
     return out;
 }
 
+// Covers are decoded on a second thread, so scrolling never waits for one.
+struct Cover { HBITMAP picture; int width; };  // no picture: the game's name is shown instead
+struct CoverJob { std::string key; Game game; int w, h; HBITMAP result; };
+
+std::map<std::string, Cover> covers;  // the rows on screen and one row either side
+std::set<std::string> wanted;         // the same rows, as of the last paint
+CRITICAL_SECTION coverLock;           // guards the three below
+std::vector<CoverJob> coverJobs;      // most urgent first
+std::string coverInWork;
+bool coverThread;
+
+// Changes whenever the picture would, so a rescan keeps covers that are still right.
+std::string coverKey(const Game& g) { return g.id + (g.installed ? "|1|" : "|0|") + narrow(g.cover); }
+
+DWORD WINAPI loadCovers(void*) {
+    for (;;) {
+        EnterCriticalSection(&coverLock);
+        coverInWork.clear();
+        if (coverJobs.empty()) {
+            coverThread = false;
+            LeaveCriticalSection(&coverLock);
+            return 0;
+        }
+        auto* job = new CoverJob(std::move(coverJobs.front()));
+        coverJobs.erase(coverJobs.begin());
+        coverInWork = job->key;
+        LeaveCriticalSection(&coverLock);
+        job->result = loadCover(job->game, job->w, job->h);
+        if (!PostMessageW(frame, COVER_LOADED, 0, (LPARAM)job)) {
+            DeleteObject(job->result);
+            delete job;
+        }
+    }
+}
+
+// Replaces the waiting list, so covers that were scrolled past are not loaded for nothing.
+void requestCovers(std::vector<CoverJob> jobs) {
+    EnterCriticalSection(&coverLock);
+    jobs.erase(std::remove_if(jobs.begin(), jobs.end(), [](const CoverJob& j) { return j.key == coverInWork; }), jobs.end());
+    coverJobs.swap(jobs);
+    if (!coverJobs.empty() && !coverThread) {
+        HANDLE thread = CreateThread(nullptr, 256 << 10, loadCovers, nullptr, 0, nullptr);
+        coverThread = thread != nullptr;
+        if (thread) CloseHandle(thread);
+    }
+    LeaveCriticalSection(&coverLock);
+}
+
 void dropCovers() {
-    for (auto& c : covers) DeleteObject(c.second);
+    requestCovers({});
+    for (auto& c : covers) DeleteObject(c.second.picture);
     covers.clear();
+    wanted.clear();
 }
 
 struct Download { wstring file; std::vector<std::string> urls; };
@@ -243,7 +326,7 @@ DWORD WINAPI downloadCovers(void* arg) {
             CloseHandle(process.hThread);
             CloseHandle(process.hProcess);
             if (code == 0 && MoveFileExW(part.c_str(), job.file.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-                PostMessageW(frame, COVER_READY, 0, 0);
+                PostMessageW(frame, COVER_DOWNLOADED, 0, 0);
                 break;
             }
             DeleteFileW(part.c_str());
@@ -344,7 +427,7 @@ void start(const Game& g) {
 
 // ---------- grid of games ----------
 
-struct Layout { int columns, cardW, rowH, margin, gap, top, contentH, viewH; };
+struct Layout { int columns, cardW, coverH, rowH, margin, gap, top, contentH, viewH; };
 
 Layout layout() {
     RECT r;
@@ -356,7 +439,8 @@ Layout layout() {
     int room = std::max((int)r.right - 2 * l.margin, px(100));
     l.columns = std::max(1, (room + l.gap) / (px(156) + l.gap));
     l.cardW = (room - (l.columns - 1) * l.gap) / l.columns;
-    l.rowH = l.cardW * 3 / 2 + px(74);
+    l.coverH = l.cardW * 3 / 2;
+    l.rowH = l.coverH + px(74);
     l.contentH = l.top + ((int)shown.size() + l.columns - 1) / l.columns * l.rowH + px(16);
     l.viewH = r.bottom;
     return l;
@@ -388,10 +472,64 @@ void scrollTo(int y) {
     Layout l = layout();
     y = std::max(0, std::min(y, l.contentH - l.viewH));
     SCROLLINFO s = {sizeof(s), SIF_RANGE | SIF_PAGE | SIF_POS, 0, l.contentH - 1, (UINT)l.viewH, y, 0};
-    int by = scrollY - y;
-    scrollY = y;
     SetScrollInfo(grid, SB_VERT, &s, TRUE);
-    if (by) ScrollWindowEx(grid, 0, by, nullptr, nullptr, nullptr, nullptr, SW_INVALIDATE);
+    if (y == scrollY) return;
+    scrollY = y;
+    // The whole view is redrawn in one step. Moving what is on screen and then filling the gap showed as flicker.
+    InvalidateRect(grid, nullptr, FALSE);
+}
+
+void jumpTo(int y) {
+    KillTimer(grid, GLIDE_TIMER);
+    glideTo = -1;
+    scrollTo(y);
+}
+
+double milliseconds() {
+    LARGE_INTEGER now, per;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&per);
+    return now.QuadPart * 1000.0 / per.QuadPart;
+}
+
+double glideY, glideTime;
+
+// Scroll smoothly, unless animations are turned off in Windows.
+void glide(int y) {
+    BOOL animate = TRUE;
+    SystemParametersInfoW(0x1042 /* SPI_GETCLIENTAREAANIMATION */, 0, &animate, 0);
+    if (!animate) return jumpTo(y);
+    Layout l = layout();
+    y = std::max(0, std::min(y, l.contentH - l.viewH));
+    if (y == scrollY && glideTo < 0) return;
+    if (glideTo < 0) {
+        glideY = scrollY;
+        glideTime = milliseconds();
+        SetTimer(grid, GLIDE_TIMER, 10, nullptr);
+    }
+    glideTo = y;
+    hover = -1;
+}
+
+int heading() { return glideTo >= 0 ? glideTo : scrollY; }
+
+void glideStep() {
+    const double now = milliseconds();
+    glideY = glideTo + (glideY - glideTo) * exp((glideTime - now) / 55);
+    glideTime = now;
+    const bool there = fabs(glideY - glideTo) < 1;
+    const int y = there ? glideTo : (int)lround(glideY);
+    if (there) {
+        jumpTo(y);
+        POINT p;  // the pointer is now over another card
+        GetCursorPos(&p);
+        if (WindowFromPoint(p) == grid) {
+            ScreenToClient(grid, &p);
+            SendMessageW(grid, WM_MOUSEMOVE, 0, MAKELPARAM(p.x, p.y));
+        }
+    } else {
+        scrollTo(y);
+    }
 }
 
 void select(int i) {
@@ -400,8 +538,9 @@ void select(int i) {
     selected = std::max(0, std::min(i, (int)shown.size() - 1));
     Layout l = layout();
     RECT r = cardRect(l, selected);
-    if (r.top < px(8)) scrollTo(scrollY + r.top - px(8));
-    else if (r.bottom > l.viewH) scrollTo(scrollY + std::min((int)r.bottom - l.viewH, (int)r.top - px(8)));
+    OffsetRect(&r, 0, scrollY - heading());
+    if (r.top < px(8)) glide(heading() + r.top - px(8));
+    else if (r.bottom > l.viewH) glide(heading() + std::min((int)r.bottom - l.viewH, (int)r.top - px(8)));
     repaintCard(selected);
 }
 
@@ -410,37 +549,27 @@ wstring played(int minutes) {
     return L" \u00b7 " + (minutes < 60 ? wide(num(minutes)) + L" min" : wide(num((minutes + 30) / 60)) + L" h");
 }
 
-// False if its cover still has to be loaded.
-bool paintCard(HDC dc, const Layout& l, int i, bool mayLoad) {
+void paintCard(HDC dc, const Layout& l, int i) {
     const Game& g = library.games[shown[i]];
-    RECT r = cardRect(l, i), cover = {r.left, r.top, r.right, r.top + coverH};
-    auto it = covers.find(shown[i]);
-    if (it == covers.end() && mayLoad) it = covers.emplace(shown[i], loadCover(g)).first;
-    const bool ready = it != covers.end();
-    if (!ready) {
-        roundRect(dc, cover, 8, RAISED, RAISED);
-    } else if (it->second) {
+    RECT r = cardRect(l, i), cover = {r.left, r.top, r.right, r.top + l.coverH};
+    auto it = covers.find(coverKey(g));
+    if (it != covers.end() && it->second.picture) {
         HDC from = CreateCompatibleDC(dc);
-        HGDIOBJ old = SelectObject(from, it->second);
-        BitBlt(dc, r.left, r.top, coverW, coverH, from, 0, 0, SRCCOPY);
+        HGDIOBJ old = SelectObject(from, it->second.picture);
+        const int w = it->second.width;
+        if (w == l.cardW) {
+            BitBlt(dc, r.left, r.top, w, l.coverH, from, 0, 0, SRCCOPY);
+        } else {  // the window is being resized: stretch until the right size is ready
+            SetStretchBltMode(dc, COLORONCOLOR);
+            StretchBlt(dc, r.left, r.top, l.cardW, l.coverH, from, 0, 0, w, w * 3 / 2, SRCCOPY);
+        }
         SelectObject(from, old);
         DeleteDC(from);
     } else {
         roundRect(dc, cover, 8, RAISED, RAISED);
-        HICON icon = nullptr;
-        const int size = px(96);
-        typedef UINT(WINAPI * Extract)(LPCWSTR, int, int, int, HICON*, UINT*, UINT, UINT);
-        static auto extract = entry<Extract>(L"user32.dll", "PrivateExtractIconsW");
-        if (!g.path.empty() && extract) extract(g.path.c_str(), 0, size, size, &icon, nullptr, 1, 0);
-        if (icon) {
-            DrawIconEx(dc, (cover.left + cover.right - size) / 2, (cover.top + cover.bottom - size) / 2, icon, size, size,
-                       0, nullptr, DI_NORMAL);
-            DestroyIcon(icon);
-        } else {
-            RECT t = cover;
-            InflateRect(&t, -px(12), -px(24));
-            text(dc, g.title, t, font, MUTED, DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS);
-        }
+        RECT t = cover;
+        InflateRect(&t, -px(12), -px(24));
+        if (it != covers.end()) text(dc, g.title, t, font, MUTED, DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS);
     }
     bool focused = keyboard && i == selected && GetFocus() == grid;
     if (i == hover || focused) {
@@ -457,45 +586,93 @@ bool paintCard(HDC dc, const Layout& l, int i, bool mayLoad) {
     RECT meta = {r.left, name.bottom, r.right, name.bottom + px(20)};
     wstring from = !g.family.empty() ? L"From " + g.family : STORES[g.store];
     text(dc, from + played(g.minutes), meta, fontSmall, MUTED, DT_SINGLELINE | DT_END_ELLIPSIS);
-    return ready;
+}
+
+bool scrollingUp;
+HDC bufferDC;
+HBITMAP bufferBitmap;
+int bufferW, bufferH;
+
+// Kept only while things move: a timer frees it shortly after the last paint.
+void freeBuffer() {
+    KillTimer(grid, FREE_TIMER);
+    DeleteDC(bufferDC);
+    DeleteObject(bufferBitmap);
+    bufferDC = nullptr;
+    bufferBitmap = nullptr;
 }
 
 void paintGrid() {
     PAINTSTRUCT ps;
-    HDC dc = BeginPaint(grid, &ps);
+    HDC screen = BeginPaint(grid, &ps);
     Layout l = layout();
-    if (l.cardW != coverW) {
-        dropCovers();
-        coverW = l.cardW;
-        coverH = l.cardW * 3 / 2;
+    RECT all;
+    GetClientRect(grid, &all);
+    if (bufferDC && (bufferW != all.right || bufferH != all.bottom)) freeBuffer();
+    if (!bufferDC) {
+        bufferW = all.right;
+        bufferH = all.bottom;
+        bufferDC = CreateCompatibleDC(screen);
+        bufferBitmap = CreateCompatibleBitmap(screen, std::max(1, bufferW), std::max(1, bufferH));
+        SelectObject(bufferDC, bufferBitmap);
     }
-    // Card by card, straight to the screen: covers are opaque, so there is no need for a full-size back buffer.
+    SetTimer(grid, FREE_TIMER, 1000, nullptr);
+
+    // Draw everything out of sight, then show it in one step.
+    HDC dc = bufferDC;
     FillRect(dc, &ps.rcPaint, bgBrush);
-    int first = std::max(0, (scrollY - l.top) / l.rowH * l.columns);
-    int last = std::min((int)shown.size(), ((scrollY + l.viewH - l.top) / l.rowH + 1) * l.columns);
-    std::set<int> visible;
-    std::vector<int> waiting;
-    const DWORD started = GetTickCount();
+    const int count = (int)shown.size();
+    const int first = std::min(count, std::max(0, (scrollY - l.top) / l.rowH * l.columns));
+    const int last = std::max(first, std::min(count, ((scrollY + l.viewH - l.top) / l.rowH + 1) * l.columns));
     for (int i = first; i < last; i++) {
-        visible.insert(shown[i]);
         RECT r = cardRect(l, i), hit;
-        // Load covers for a moment, then let scrolling and clicks through before loading more.
-        if (IntersectRect(&hit, &r, &ps.rcPaint) && !paintCard(dc, l, i, GetTickCount() - started < 16)) waiting.push_back(i);
+        if (IntersectRect(&hit, &r, &ps.rcPaint)) paintCard(dc, l, i);
     }
     if (shown.empty()) {
-        RECT r = {0, px(60), 0, px(100)};
-        RECT c;
-        GetClientRect(grid, &c);
-        r.right = c.right;
+        RECT r = {0, px(60), all.right, px(100)};
         text(dc, library.games.empty() ? L"No games found." : L"No games match. Clear the search or pick another tab.",
              r, font, MUTED, DT_CENTER | DT_SINGLELINE);
     }
+    BitBlt(screen, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right - ps.rcPaint.left, ps.rcPaint.bottom - ps.rcPaint.top,
+           dc, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
     EndPaint(grid, &ps);
-    for (int i : waiting) repaintCard(i);
-    // Only covers on screen stay in memory.
+
+    // Keep the covers on screen plus the next row in both directions, and nothing else. Ask for the missing ones.
+    static int lastY;
+    if (scrollY != lastY) scrollingUp = scrollY < lastY, lastY = scrollY;
+    const int before = std::max(0, first - l.columns), after = std::min(count, last + l.columns);
+    std::vector<int> order;
+    for (int i = first; i < last; i++) order.push_back(i);
+    for (int part = 0; part < 2; part++)
+        if ((part == 0) == scrollingUp) for (int i = first - 1; i >= before; i--) order.push_back(i);
+        else for (int i = last; i < after; i++) order.push_back(i);
+    std::vector<CoverJob> missing;
+    wanted.clear();
+    for (int i : order) {
+        const Game& g = library.games[shown[i]];
+        std::string key = coverKey(g);
+        auto have = covers.find(key);
+        if (have == covers.end() || (have->second.picture && have->second.width != l.cardW))
+            missing.push_back({key, g, l.cardW, l.coverH, nullptr});
+        wanted.insert(std::move(key));
+    }
     for (auto c = covers.begin(); c != covers.end();)
-        if (visible.count(c->first)) ++c;
-        else DeleteObject(c->second), c = covers.erase(c);
+        if (wanted.count(c->first)) ++c;
+        else DeleteObject(c->second.picture), c = covers.erase(c);
+    requestCovers(std::move(missing));
+}
+
+void coverLoaded(CoverJob* job) {
+    if (wanted.count(job->key)) {
+        Cover& c = covers[job->key];
+        DeleteObject(c.picture);
+        c = {job->result, job->w};
+        for (int i = 0; i < (int)shown.size(); i++)
+            if (library.games[shown[i]].id == job->game.id) repaintCard(i);
+    } else {
+        DeleteObject(job->result);
+    }
+    delete job;
 }
 
 void cardMenu(int i, POINT at);
@@ -506,7 +683,7 @@ LRESULT CALLBACK gridProc(HWND w, UINT m, WPARAM a, LPARAM b) {
         case WM_PAINT: paintGrid(); return 0;
         case WM_ERASEBKGND: return 1;
         case WM_SIZE:
-            scrollTo(scrollY);
+            jumpTo(scrollY);
             InvalidateRect(w, nullptr, FALSE);
             return 0;
         case WM_VSCROLL: {
@@ -514,11 +691,11 @@ LRESULT CALLBACK gridProc(HWND w, UINT m, WPARAM a, LPARAM b) {
             GetScrollInfo(w, SB_VERT, &s);
             int page = layout().viewH * 9 / 10;
             switch (LOWORD(a)) {
-                case SB_LINEUP: scrollTo(scrollY - px(60)); break;
-                case SB_LINEDOWN: scrollTo(scrollY + px(60)); break;
-                case SB_PAGEUP: scrollTo(scrollY - page); break;
-                case SB_PAGEDOWN: scrollTo(scrollY + page); break;
-                case SB_THUMBTRACK: case SB_THUMBPOSITION: scrollTo(s.nTrackPos); break;
+                case SB_LINEUP: glide(heading() - px(60)); break;
+                case SB_LINEDOWN: glide(heading() + px(60)); break;
+                case SB_PAGEUP: glide(heading() - page); break;
+                case SB_PAGEDOWN: glide(heading() + page); break;
+                case SB_THUMBTRACK: case SB_THUMBPOSITION: jumpTo(s.nTrackPos); break;
             }
             return 0;
         }
@@ -526,13 +703,15 @@ LRESULT CALLBACK gridProc(HWND w, UINT m, WPARAM a, LPARAM b) {
             wheel += GET_WHEEL_DELTA_WPARAM(a) * px(110);
             int by = wheel / WHEEL_DELTA;
             wheel -= by * WHEEL_DELTA;
-            scrollTo(scrollY - by);
-            POINT p = {GET_X_LPARAM(b), GET_Y_LPARAM(b)};
-            ScreenToClient(w, &p);
-            b = MAKELPARAM(p.x, p.y);
-        }  // the pointer is now over another card
-        // fall through
+            if (by) glide(heading() - by);
+            return 0;
+        }
+        case WM_TIMER:
+            if (a == GLIDE_TIMER && glideTo >= 0) glideStep();
+            if (a == FREE_TIMER) freeBuffer();
+            return 0;
         case WM_MOUSEMOVE: {
+            if (glideTo >= 0) return 0;  // settles when the scrolling does
             int now = cardAt(GET_X_LPARAM(b), GET_Y_LPARAM(b));
             if (now != hover) {
                 repaintCard(hover);
@@ -661,7 +840,7 @@ void refresh(bool toTop) {
     hover = -1;
     if (toTop) scrollY = 0, selected = shown.empty() ? -1 : 0;
     selected = std::min(selected, (int)shown.size() - 1);
-    scrollTo(scrollY);
+    jumpTo(scrollY);
     InvalidateRect(grid, nullptr, FALSE);
 }
 
@@ -777,7 +956,6 @@ void repaintButtons() {
 // Show a new scan if anything changed.
 void show(Library& fresh) {
     if (fresh.games == library.games && fresh.warnings == library.warnings) return;
-    dropCovers();
     std::swap(library, fresh);
     refresh(false);
     arrange();
@@ -980,12 +1158,13 @@ LRESULT CALLBACK frameProc(HWND w, UINT m, WPARAM a, LPARAM b) {
             KillTimer(w, TOAST_TIMER);
             ShowWindow(toast, SW_HIDE);
             return 0;
-        case COVER_READY:
+        case COVER_DOWNLOADED:  // forget which covers were missing, so they are looked for again
             for (auto c = covers.begin(); c != covers.end();)
-                if (c->second) ++c;
+                if (c->second.picture) ++c;
                 else c = covers.erase(c);
             InvalidateRect(grid, nullptr, FALSE);
             return 0;
+        case COVER_LOADED: coverLoaded((CoverJob*)b); return 0;
         case DRIVES_READY: drivesReady((Search*)b); return 0;
         case WM_DROPFILES: dropped((HGLOBAL)a); return 0;
         case WM_CLOSE: saveSettings(); DestroyWindow(w); return 0;
@@ -1087,6 +1266,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR arguments, int show) {
     ReleaseDC(nullptr, screen);
     ULONG_PTR gdiplus;
     Gdiplus::GdiplusStartupInput input;
+    InitializeCriticalSection(&coverLock);
     Gdiplus::GdiplusStartup(&gdiplus, &input, nullptr);
     bgBrush = CreateSolidBrush(BG);
     raisedBrush = CreateSolidBrush(RAISED);
